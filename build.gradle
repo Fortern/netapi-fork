@@ -2,15 +2,21 @@ plugins {
     id 'java'
 }
 
+java.sourceCompatibility = JavaVersion.VERSION_1_8
+java.targetCompatibility = JavaVersion.VERSION_1_8
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+
 group = 'com.coloryr'
-version = '1.0-SNAPSHOT'
+version = '1.0.1'
 
 repositories {
     mavenCentral()
 }
 
+configurations.testImplementation.extendsFrom configurations.compileOnly
+
 dependencies {
-    compileOnly fileTree(dir: 'libs', include: ['*.jar'])
+    compileOnly files("libs/server-4.3.2-all.jar")
     compileOnly "com.google.code.gson:gson:2.14.0"
     compileOnly("net.kyori:adventure-text-minimessage:4.26.1")
 

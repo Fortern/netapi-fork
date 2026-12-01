@@ -13,3 +13,9 @@ allmusic 音乐api示范
 5. 打开插件，然后复制cookie，选择json
 ![](./img/pic1.png)
 6. 打开插件配置文件，覆盖`cookie.json`，输入/music reload
+
+## 自动续期
+
+netapi 每小时检查账号状态，满 24 小时后尝试续期。`/music reload` 会保留这个间隔。服务端重启后，会立即尝试续期。
+
+临时网络故障会在下一次检查时重试。日志提示账号已退出时，重新导入浏览器导出的 Cookie 即可。

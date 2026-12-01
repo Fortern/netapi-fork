@@ -29,6 +29,7 @@ import java.util.List;
 public class NetiApiMain implements IMusicApi {
 
     private boolean isUpdate;
+    private final LoginRefresh loginRefresh = new LoginRefresh();
 
     private File configFile;
     private ConfigObj config;
@@ -146,6 +147,12 @@ public class NetiApiMain implements IMusicApi {
                 e.printStackTrace();
             }
         }
+        loginRefresh.start();
+    }
+
+    @Override
+    public void stop() {
+        loginRefresh.stop();
     }
 
     @Override

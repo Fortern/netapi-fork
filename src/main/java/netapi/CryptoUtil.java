@@ -118,7 +118,7 @@ public class CryptoUtil {
     public static EncResObj eapi(String url, JsonObject object) {
         String text = AllMusic.gson.toJson(object);
         String message = "nobody" + url + "use" + text + "md5forencrypt";
-        String digest = getMd5(message);
+        String digest = getMd5(message).toLowerCase(java.util.Locale.ROOT);
         String data = url + "-36cd479b6b5-" + text + "-36cd479b6b5-" + digest;
         return new EncResObj(aesEncrypt(data, eapiKey), "");
     }
