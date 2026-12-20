@@ -7,7 +7,7 @@ java.targetCompatibility = JavaVersion.VERSION_1_8
 tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
 
 group = 'com.coloryr'
-version = '1.2'
+version = '1.2.1'
 
 repositories {
     mavenCentral()

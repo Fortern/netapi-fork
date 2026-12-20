@@ -40,6 +40,7 @@ class NetApiHttpClientTest {
     private Path cookieFile;
     private String web;
     private String client;
+    private LoginRefresh login;
     private String webCookie;
     private String refreshCookie;
     private String userAgent;
@@ -67,6 +68,7 @@ class NetApiHttpClientTest {
         server = HttpServer.create(new InetSocketAddress(loopback, 0), 0);
         web = "http://music.163.com:" + server.getAddress().getPort();
         client = "http://interfacepc.music.163.com:" + server.getAddress().getPort();
+        login = new LoginRefresh(web, client, System::currentTimeMillis, dir);
         server.createContext("/", exchange -> {
             String path = exchange.getRequestURI().getPath();
             String cookies = exchange.getRequestHeaders().getFirst("Cookie");
@@ -146,8 +148,7 @@ class NetApiHttpClientTest {
 
     @Test void refreshUsesIdenticalFieldsInCookieAndEapiPayload() throws Exception {
         prepareWebSession();
-        LoginRefresh refresh = new LoginRefresh(web, client);
-        refresh.check(MusicHttpClient.createCookieStore());
+        login.check(MusicHttpClient.createCookieStore());
         assertTrue(logs.isEmpty());
         assertTrue(webCookie.contains("MUSIC_U=initial"));
         assertEquals(1, cookieHeaders);
@@ -174,7 +175,7 @@ class NetApiHttpClientTest {
 
         MusicHttpClient.loadCookies(cookieFile);
         CookieStore reloaded = MusicHttpClient.createCookieStore();
-        refresh.check(reloaded);
+        login.check(reloaded);
         assertTrue(webCookie.contains("MUSIC_U=rotated"));
         assertTrue(webCookie.contains("__csrf=csrf-rotated"));
         assertFalse(webCookie.contains("MUSIC_U=initial"));
@@ -187,14 +188,13 @@ class NetApiHttpClientTest {
 
     @Test void hostOnlyResponseUpdatesTheOriginalWebSession() throws Exception {
         responseDomain = "";
-        LoginRefresh refresh = new LoginRefresh(web, client);
-        refresh.check(MusicHttpClient.createCookieStore());
+        login.check(MusicHttpClient.createCookieStore());
         assertTrue(logs.isEmpty());
         assertTrue(refreshCookie.matches(".*deviceId=[A-F0-9]{52}.*"));
         assertTrue(refreshCookie.contains("mobilename=;"));
         assertTrue(refreshCookie.contains("__csrf=;"));
         MusicHttpClient.loadCookies(cookieFile);
-        refresh.check(MusicHttpClient.createCookieStore());
+        login.check(MusicHttpClient.createCookieStore());
         assertTrue(webCookie.contains("MUSIC_U=rotated"));
         assertTrue(webCookie.contains("__csrf=csrf-rotated"));
         assertEquals(1, refreshes);
@@ -202,7 +202,7 @@ class NetApiHttpClientTest {
 
     @Test void redirectDoesNotForwardCredentialsOrWriteCookies() throws Exception {
         responseStatus = 307;
-        new LoginRefresh(web, client).check(MusicHttpClient.createCookieStore());
+        login.check(MusicHttpClient.createCookieStore());
         assertEquals(0, redirects);
         assertEquals(1, refreshes);
         assertFalse(new String(Files.readAllBytes(cookieFile), StandardCharsets.UTF_8).contains("rotated"));
@@ -210,7 +210,7 @@ class NetApiHttpClientTest {
 
     @Test void rejectsForeignCookieDomains() throws Exception {
         responseDomain = "Domain=example.org; ";
-        new LoginRefresh(web, client).check(MusicHttpClient.createCookieStore());
+        login.check(MusicHttpClient.createCookieStore());
         assertEquals(1, logs.size());
         assertFalse(new String(Files.readAllBytes(cookieFile), StandardCharsets.UTF_8).contains("rotated"));
     }

@@ -27,6 +27,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class LoginRefreshTest {
     @TempDir Path dir;
     Path file;
+    Path record;
     final List<String> logs = new CopyOnWriteArrayList<>();
     static final String MISSING = "[AllMusic/netapi] 账号已登录，续期未收到 MUSIC_U（200），将自动重试";
     static final String RECOVERED = "[AllMusic/netapi] 登录续期已恢复";
@@ -48,6 +49,7 @@ class LoginRefreshTest {
 
     @BeforeEach void init() throws Exception {
         file = dir.resolve("cookie.json");
+        record = dir.resolve("netapi-last-refresh.json");
         importToken("initial");
         AllMusic.log = new IAllMusicLogger() {
             public void data(String msg) {
@@ -78,7 +80,13 @@ class LoginRefreshTest {
         });
         server.start();
         MusicHttpClient.client = HttpClients.custom().disableAutomaticRetries().build();
-        refresh = new LoginRefresh(base, base, now::get);
+        refresh = new LoginRefresh(base, base, now::get, dir);
+    }
+
+    void restart() throws IOException {
+        refresh.stop();
+        MusicHttpClient.loadCookies(file);
+        refresh = new LoginRefresh(base, base, now::get, dir);
     }
 
     void nextDay() {
@@ -105,28 +113,77 @@ class LoginRefreshTest {
         refresh.check(first);
         assertEquals("rotated", token());
         assertTrue(logs.isEmpty());
-        assertFalse(Files.exists(dir.resolve("netapi-last-refresh.txt")));
+        String saved = new String(Files.readAllBytes(record), StandardCharsets.UTF_8);
+        assertFalse(saved.contains("rotated"));
+        assertFalse(saved.contains("initial"));
         MusicHttpClient.saveCookies(pending);
         refresh.check(first);
         assertEquals(1, refreshes);
         assertTrue(accountCookie.contains("MUSIC_U=rotated"));
-        MusicHttpClient.loadCookies(file);
+        restart();
+        now.set(TimeUnit.HOURS.toMillis(23));
         refresh.check(MusicHttpClient.createCookieStore());
+        assertEquals(3, accounts);
         assertEquals(1, refreshes);
         assertTrue(logs.isEmpty());
         assertEquals("rotated", token());
         assertTrue(MusicHttpClient.createCookieStore().getCookies().get(0).isHttpOnly());
         assertNotNull(MusicHttpClient.createCookieStore().getCookies().get(0).getExpiryInstant());
+        now.set(TimeUnit.HOURS.toMillis(24));
+        refresh.check(MusicHttpClient.createCookieStore());
+        assertEquals(2, refreshes);
         importToken("manual");
         assertFalse(MusicHttpClient.persistCookies(first));
         MusicHttpClient.loadCookies(file);
         assertEquals("manual", token());
     }
 
+    @Test void restartWithDifferentCredentialsRefreshesImmediately() throws Exception {
+        responseCookie = "MUSIC_U=rotated; Path=/";
+        refresh.check(MusicHttpClient.createCookieStore());
+        importToken("manual");
+        restart();
+        responseCookie = "MUSIC_U=renewed; Path=/";
+        refresh.check(MusicHttpClient.createCookieStore());
+        assertEquals(2, refreshes);
+        assertEquals("renewed", token());
+        assertTrue(logs.isEmpty());
+    }
+
+    @Test void rejectedAttemptIsOnlyRememberedUntilRestart() throws Exception {
+        refreshBody = "{\"code\":200,\"bizCode\":\"400\"}";
+        refresh.check(MusicHttpClient.createCookieStore());
+        MusicHttpClient.loadCookies(file);
+        refresh.check(MusicHttpClient.createCookieStore());
+        assertEquals(1, refreshes);
+        assertFalse(Files.exists(record));
+        restart();
+        refreshBody = "{\"code\":200}";
+        responseCookie = "MUSIC_U=renewed; Path=/";
+        refresh.check(MusicHttpClient.createCookieStore());
+        assertEquals(2, refreshes);
+        assertEquals("renewed", token());
+        assertTrue(Files.exists(record));
+    }
+
+    @Test void brokenOrFutureRecordCannotBlockRenewal() throws Exception {
+        Files.write(record, "{broken".getBytes(StandardCharsets.UTF_8));
+        now.set(TimeUnit.HOURS.toMillis(2));
+        responseCookie = "MUSIC_U=rotated; Path=/";
+        refresh.check(MusicHttpClient.createCookieStore());
+        assertEquals(1, refreshes);
+        restart();
+        now.set(TimeUnit.HOURS.toMillis(1));
+        refresh.check(MusicHttpClient.createCookieStore());
+        assertEquals(2, refreshes);
+        assertTrue(logs.isEmpty());
+    }
+
     @Test void deletionAndNoSetCookieDoNotCountAsRenewal() throws Exception {
         refresh.check(MusicHttpClient.createCookieStore());
         assertEquals(Collections.singletonList(MISSING), logs);
         assertEquals("initial", token());
+        assertFalse(Files.exists(record));
         nextDay();
         responseCookie = "MUSIC_U=; Path=/; Max-Age=0";
         refresh.check(MusicHttpClient.createCookieStore());
@@ -158,6 +215,7 @@ class LoginRefreshTest {
         reloadDuringRefresh = true;
         refresh.check(MusicHttpClient.createCookieStore());
         assertEquals("manual", token());
+        assertFalse(Files.exists(record));
         MusicHttpClient.loadCookies(file);
         assertEquals("manual", token());
         reloadDuringRefresh = false;
@@ -233,13 +291,39 @@ class LoginRefreshTest {
         assertEquals(1, logs.size());
         assertTrue(logs.get(0).contains("保存 cookie.json 失败："));
         assertTrue(logs.get(0).contains(file.getFileName().toString()));
+        assertFalse(Files.exists(record));
         Files.delete(file);
         refresh.check(session);
         assertEquals(1, refreshes);
         assertEquals(2, logs.size());
         assertEquals(RECOVERED, logs.get(1));
-        MusicHttpClient.loadCookies(file);
+        restart();
         assertEquals("rotated", token());
+        refresh.check(MusicHttpClient.createCookieStore());
+        assertEquals(1, refreshes);
+    }
+
+    @Test void retryingRecordWriteDoesNotExtendTheInterval() throws Exception {
+        Files.createDirectory(record);
+        CookieStore session = MusicHttpClient.createCookieStore();
+        responseCookie = "MUSIC_U=rotated; Path=/";
+        refresh.check(session);
+        refresh.check(session);
+        assertEquals(1, refreshes);
+        assertEquals(1, logs.size());
+        assertTrue(logs.get(0).contains("netapi-last-refresh.json"));
+        Files.delete(record);
+        now.set(TimeUnit.HOURS.toMillis(2));
+        refresh.check(session);
+        assertEquals(RECOVERED, logs.get(1));
+        assertTrue(Files.isRegularFile(record));
+        restart();
+        refresh.check(MusicHttpClient.createCookieStore());
+        assertEquals(1, refreshes);
+        now.set(TimeUnit.HOURS.toMillis(24));
+        refresh.check(MusicHttpClient.createCookieStore());
+        assertEquals(2, refreshes);
+        assertEquals(2, logs.size());
     }
 
     @Test void businessCode400IsReportedAndAValidRefreshRecovers() {

@@ -9,6 +9,7 @@ import com.google.gson.JsonObject;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.nio.file.Path;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -22,24 +23,23 @@ final class LoginRefresh {
     private final URI accountUrl;
     private final URI refreshUrl;
     private final LongSupplier clock;
-    private String attemptedToken;
+    private final Path recordFile;
+    private RefreshRecord lastAttempt;
+    private boolean recordPending;
     private String refreshProblem;
-    private long nextRefreshMillis;
     private ScheduledExecutorService worker;
     private ScheduledFuture<?> scheduled;
 
     LoginRefresh() {
-        this("https://music.163.com", "https://interfacepc.music.163.com");
+        this("https://music.163.com", "https://interfacepc.music.163.com",
+                System::currentTimeMillis, AllMusic.basePath.toPath());
     }
 
-    LoginRefresh(String web, String client) {
-        this(web, client, System::currentTimeMillis);
-    }
-
-    LoginRefresh(String web, String client, LongSupplier clock) {
+    LoginRefresh(String web, String client, LongSupplier clock, Path directory) {
         accountUrl = URI.create(web + "/weapi/w/nuser/account/get");
         refreshUrl = URI.create(client);
         this.clock = clock;
+        recordFile = directory.resolve("netapi-last-refresh.json");
     }
 
     synchronized void start() {
@@ -62,7 +62,7 @@ final class LoginRefresh {
         if (worker != null) worker.shutdownNow();
         worker = null;
         scheduled = null;
-        attemptedToken = null;
+        lastAttempt = null;
     }
 
     void check(CookieStore session) {
@@ -84,13 +84,7 @@ final class LoginRefresh {
             problem(session, "账号已登录，未找到可续期的 MUSIC_U，将重新检查");
             return;
         }
-        // 同一份凭据每天只尝试一次。检查通过不能清除之前的续期故障。
-        if (token.equals(attemptedToken) && clock.getAsLong() < nextRefreshMillis) {
-            if (!status.saved) problem(session, WRITE_FAILED);
-            else if (refreshProblem != null) problem(session, refreshProblem);
-            else healthy(session, WRITE_FAILED.equals(lastProblem));
-            return;
-        }
+        if (skipRefresh(session, token, status.saved)) return;
         NetApiHttpClient.Result response;
         JsonObject reply;
         try {
@@ -157,20 +151,42 @@ final class LoginRefresh {
         return value.matches("-?[0-9]{1,6}") ? Integer.parseInt(value) : -1;
     }
 
+    private synchronized boolean skipRefresh(CookieStore session, String token, boolean saved) {
+        if (session != MusicHttpClient.createCookieStore()) return true;
+        if (lastAttempt == null) {
+            lastAttempt = RefreshRecord.load(recordFile);
+            recordPending = false;
+            refreshProblem = null;
+        }
+        if (lastAttempt == null || !lastAttempt.isRecent(token, clock.getAsLong())) return false;
+        reportAttempt(session, saved);
+        return true;
+    }
+
     private synchronized void complete(CookieStore session, String token, String failure) {
         if (session != MusicHttpClient.createCookieStore()) return;
-        attemptedToken = token;
-        nextRefreshMillis = clock.getAsLong() + TimeUnit.DAYS.toMillis(1);
+        lastAttempt = new RefreshRecord(token, clock.getAsLong());
         refreshProblem = failure;
-        if (!MusicHttpClient.persistCookies(session)) problem(session, WRITE_FAILED);
-        else if (failure != null) problem(session, failure);
-        else healthy(session, true);
+        recordPending = failure == null;
+        reportAttempt(session, MusicHttpClient.persistCookies(session));
+    }
+
+    // 先保存 cookie.json。写入失败时，下次账号检查只补写文件，沿用实际续期时间。
+    private void reportAttempt(CookieStore session, boolean saved) {
+        if (!saved) problem(session, WRITE_FAILED);
+        else if (refreshProblem != null) problem(session, refreshProblem);
+        else if (recordPending && !lastAttempt.save(recordFile)) {
+            problem(session, "保存 netapi-last-refresh.json 失败，将自动重试");
+        } else {
+            healthy(session, recordPending || WRITE_FAILED.equals(lastProblem));
+            recordPending = false;
+        }
     }
 
     private synchronized void expired(CookieStore session) {
         if (session != MusicHttpClient.createCookieStore()) return;
         if (scheduled != null) scheduled.cancel(false);
-        attemptedToken = null;
+        lastAttempt = null;
         problem(session, "账号已退出，请更新 cookie.json 后执行 /music reload");
     }
 
