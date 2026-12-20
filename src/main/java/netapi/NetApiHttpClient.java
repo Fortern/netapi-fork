@@ -7,6 +7,7 @@ import com.coloryr.allmusic.libs.org.apache.hc.client5.http.cookie.CookieStore;
 import com.coloryr.allmusic.libs.org.apache.hc.client5.http.entity.UrlEncodedFormEntity;
 import com.coloryr.allmusic.libs.org.apache.hc.client5.http.impl.classic.CloseableHttpResponse;
 import com.coloryr.allmusic.libs.org.apache.hc.client5.http.protocol.HttpClientContext;
+import com.coloryr.allmusic.libs.org.apache.hc.core5.http.Header;
 import com.coloryr.allmusic.libs.org.apache.hc.core5.http.HttpEntity;
 import com.coloryr.allmusic.libs.org.apache.hc.core5.http.ParseException;
 import com.coloryr.allmusic.libs.org.apache.hc.core5.http.NameValuePair;
@@ -15,7 +16,6 @@ import com.coloryr.allmusic.libs.org.apache.hc.core5.http.message.BasicNameValue
 import com.coloryr.allmusic.server.core.AllMusic;
 import com.coloryr.allmusic.server.core.music.MusicHttpClient;
 import com.coloryr.allmusic.server.core.objs.HttpResObj;
-import com.coloryr.allmusic.libs.org.apache.hc.core5.http.Header;
 import netapi.obj.EncResObj;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -86,16 +86,16 @@ public class NetApiHttpClient {
         }
     }
 
-    enum CookieUpdate { NOT_SENT, NOT_APPLIED, SAVED, WRITE_FAILED }
-
     static final class Result extends HttpResObj {
-        final CookieUpdate cookieUpdate;
+        final boolean saved;
         final int status;
+        final Header[] setCookies;
 
-        Result(String body, int status, CookieUpdate cookieUpdate) {
+        Result(String body, int status, boolean saved, Header[] setCookies) {
             super(body, status == 200);
             this.status = status;
-            this.cookieUpdate = cookieUpdate;
+            this.saved = saved;
+            this.setCookies = setCookies;
         }
     }
 
@@ -103,6 +103,7 @@ public class NetApiHttpClient {
         String host = uri.getHost();
         return store.getCookies().stream().filter(cookie -> {
             String domain = cookie.getDomain();
+            if (domain == null || host == null) return false;
             if (domain.startsWith(".")) domain = domain.substring(1);
             return !cookie.isExpired(Instant.now()) && pathMatches(uri.getPath(), cookie.getPath())
                     && (!cookie.isSecure() || "https".equals(uri.getScheme()))
@@ -121,8 +122,6 @@ public class NetApiHttpClient {
         HttpPost request = new HttpPost(url);
         request.setHeader("Content-Type", "application/x-www-form-urlencoded");
         request.setHeader("Referer", "https://music.163.com");
-        HttpClientContext context = HttpClientContext.create();
-        context.setCookieStore(cookieStore);
         EncResObj res;
         if (type == EncryptType.WEAPI) url = url.replaceFirst("/(?:we)?api/", "/weapi/");
         if (type == EncryptType.EAPI) url = url.replaceFirst("/e?api/", "/eapi/");
@@ -180,33 +179,20 @@ public class NetApiHttpClient {
             }
             request.setEntity(new UrlEncodedFormEntity(params));
         }
-        try (CloseableHttpResponse response = MusicHttpClient.client.execute(request, context)) {
-            int httpCode = response.getCode();
-            boolean saved = MusicHttpClient.persistCookies(cookieStore);
-            HttpEntity entity = response.getEntity();
-            String body = entity == null ? "" : EntityUtils.toString(entity, StandardCharsets.UTF_8);
-            CookieUpdate update = CookieUpdate.NOT_SENT;
-            if (!saved) {
-                update = CookieUpdate.WRITE_FAILED;
-            } else if ("/api/login/token/refresh".equals(ourl)) {
-                update = refreshCookie(response, cookieStore, request.getUri());
-            }
-            return new Result(body, httpCode, update);
-        }
+        return execute(request, cookieStore);
     }
 
-    private static CookieUpdate refreshCookie(CloseableHttpResponse response, CookieStore store, URI uri) {
-        CookieUpdate update = CookieUpdate.NOT_SENT;
-        for (Header header : response.getHeaders("Set-Cookie")) {
-            String pair = header.getValue().split(";", 2)[0].trim();
-            if (!pair.startsWith("MUSIC_U=")) continue;
-            update = CookieUpdate.NOT_APPLIED;
-            String token = pair.substring(8);
-            if (!token.isEmpty() && cookiesFor(store, uri).stream().anyMatch(cookie ->
-                    cookie.getName().equals("MUSIC_U") && cookie.getValue().equals(token))) {
-                return CookieUpdate.SAVED;
-            }
+    // 续期请求单独校验响应并写回，普通请求沿用 HttpClient 的 CookieStore。
+    static Result execute(HttpPost request, CookieStore cookieStore) throws IOException, ParseException {
+        HttpClientContext context = HttpClientContext.create();
+        if (cookieStore != null) context.setCookieStore(cookieStore);
+        try (CloseableHttpResponse response = MusicHttpClient.client.execute(request, context)) {
+            int httpCode = response.getCode();
+            boolean saved = cookieStore == null || MusicHttpClient.persistCookies(cookieStore);
+            HttpEntity entity = response.getEntity();
+            String body = entity == null ? "" : EntityUtils.toString(entity, StandardCharsets.UTF_8);
+            return new Result(body, httpCode, saved,
+                    cookieStore == null ? response.getHeaders("Set-Cookie") : null);
         }
-        return update;
     }
 }

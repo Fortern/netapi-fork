@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import com.coloryr.allmusic.server.core.AllMusic;
 import com.coloryr.allmusic.server.core.music.MusicHttpClient;
 import com.coloryr.allmusic.server.core.side.IAllMusicLogger;
@@ -30,12 +31,18 @@ class LoginRefreshTest {
     static final String MISSING = "[AllMusic/netapi] 账号已登录，续期未收到 MUSIC_U（200），将自动重试";
     static final String RECOVERED = "[AllMusic/netapi] 登录续期已恢复";
     volatile String responseCookie;
-    String statusBody = "{\"code\":200,\"profile\":{\"userId\":123}}";
+    volatile boolean reloadDuringRefresh;
+    volatile String sentCookies;
+    final AtomicLong now = new AtomicLong();
+    volatile String statusBody = "{\"code\":200,\"profile\":{\"userId\":123}}";
+    volatile String recheck;
+    volatile String refreshBody = "{\"code\":200}";
     HttpServer server;
     String base;
     volatile CountDownLatch checked = new CountDownLatch(1);
     final CountDownLatch recovered = new CountDownLatch(1);
-    int refreshes;
+    volatile int refreshes;
+    volatile int accounts;
     volatile String accountCookie;
     LoginRefresh refresh;
 
@@ -55,19 +62,27 @@ class LoginRefreshTest {
             boolean renew = exchange.getRequestURI().getPath().equals("/eapi/login/token/refresh");
             if (renew) {
                 refreshes++;
+                sentCookies = exchange.getRequestHeaders().getFirst("Cookie");
+                if (reloadDuringRefresh) importToken("manual");
+                if (recheck != null) statusBody = recheck;
                 if (responseCookie != null) exchange.getResponseHeaders().add("Set-Cookie", responseCookie);
             } else {
+                accounts++;
                 accountCookie = exchange.getRequestHeaders().getFirst("Cookie");
             }
-            byte[] bytes = (renew ? "{\"code\":200}" : statusBody).getBytes(StandardCharsets.UTF_8);
+            byte[] bytes = (renew ? refreshBody : statusBody).getBytes(StandardCharsets.UTF_8);
             exchange.sendResponseHeaders(200, bytes.length);
             exchange.getResponseBody().write(bytes);
             exchange.close();
-            if (renew) checked.countDown();
+            if (!renew) checked.countDown();
         });
         server.start();
         MusicHttpClient.client = HttpClients.custom().disableAutomaticRetries().build();
-        refresh = new LoginRefresh(base, base);
+        refresh = new LoginRefresh(base, base, now::get);
+    }
+
+    void nextDay() {
+        now.addAndGet(TimeUnit.DAYS.toMillis(1));
     }
 
     void importToken(String token) throws IOException {
@@ -112,6 +127,7 @@ class LoginRefreshTest {
         refresh.check(MusicHttpClient.createCookieStore());
         assertEquals(Collections.singletonList(MISSING), logs);
         assertEquals("initial", token());
+        nextDay();
         responseCookie = "MUSIC_U=; Path=/; Max-Age=0";
         refresh.check(MusicHttpClient.createCookieStore());
         assertEquals(2, refreshes);
@@ -120,21 +136,73 @@ class LoginRefreshTest {
         assertEquals(Arrays.asList(MISSING, "[AllMusic/netapi] 续期返回的 MUSIC_U 未生效，将自动重试"), logs);
     }
 
+    @Test void renewalWithSameValuePersistsTheNewExpiry() throws Exception {
+        responseCookie = "MUSIC_U=initial; Path=/; HttpOnly; Max-Age=2147483647";
+        refresh.check(MusicHttpClient.createCookieStore());
+        MusicHttpClient.loadCookies(file);
+        CookieStore reloaded = MusicHttpClient.createCookieStore();
+        assertEquals("initial", token());
+        assertTrue(reloaded.getCookies().get(0).getExpiryInstant()
+                .isAfter(java.time.Instant.now().plusSeconds(2147483600L)));
+        now.set(TimeUnit.HOURS.toMillis(23));
+        refresh.check(reloaded);
+        assertEquals(1, refreshes);
+        now.set(TimeUnit.HOURS.toMillis(24));
+        refresh.check(reloaded);
+        assertEquals(2, refreshes);
+        assertTrue(logs.isEmpty());
+    }
+
+    @Test void lateRefreshCannotOverwriteReloadedCredentialsOrStartCooldown() throws Exception {
+        responseCookie = "MUSIC_U=late; Path=/";
+        reloadDuringRefresh = true;
+        refresh.check(MusicHttpClient.createCookieStore());
+        assertEquals("manual", token());
+        MusicHttpClient.loadCookies(file);
+        assertEquals("manual", token());
+        reloadDuringRefresh = false;
+        responseCookie = "MUSIC_U=current; Path=/";
+        refresh.check(MusicHttpClient.createCookieStore());
+        assertEquals("current", token());
+        assertEquals(2, refreshes);
+        assertTrue(logs.isEmpty());
+    }
+
+    @Test void deviceCookieIsReusedWithoutTreatingItAsRenewal() throws Exception {
+        responseCookie = "NMTID=test-marker; Path=/; HttpOnly";
+        refresh.check(MusicHttpClient.createCookieStore());
+        assertFalse(sentCookies.contains("NMTID="));
+        assertEquals(Collections.singletonList(MISSING), logs);
+        MusicHttpClient.loadCookies(file);
+        refresh.check(MusicHttpClient.createCookieStore());
+        assertEquals(1, refreshes);
+        assertEquals(Collections.singletonList(MISSING), logs);
+        nextDay();
+        responseCookie = "MUSIC_U=renewed; Path=/";
+        refresh.check(MusicHttpClient.createCookieStore());
+        assertTrue(sentCookies.contains("NMTID=test-marker"));
+        assertEquals(Arrays.asList(MISSING, RECOVERED), logs);
+    }
+
     @Test void repeatedMissingCookieLogsOnceAcrossReloadAndOnceOnRecovery() throws Exception {
         CookieStore session = MusicHttpClient.createCookieStore();
-        for (int i = 0; i < 24; i++) refresh.check(session);
+        for (int i = 0; i < 24; i++) {
+            refresh.check(session);
+            now.addAndGet(TimeUnit.HOURS.toMillis(1));
+        }
+        assertEquals(24, accounts);
+        assertEquals(1, refreshes);
         MusicHttpClient.loadCookies(file);
-        checked = new CountDownLatch(1);
-        refresh.start();
-        assertTrue(checked.await(5, TimeUnit.SECONDS));
-        assertEquals(25, refreshes);
-        assertEquals(Collections.singletonList(MISSING), logs);
         session = MusicHttpClient.createCookieStore();
+        refresh.check(session);
+        assertEquals(2, refreshes);
+        assertEquals(Collections.singletonList(MISSING), logs);
         responseCookie = "MUSIC_U=rotated; Path=/";
+        nextDay();
         refresh.start();
         assertTrue(recovered.await(5, TimeUnit.SECONDS));
         refresh.check(session);
-        assertEquals(26, refreshes);
+        assertEquals(3, refreshes);
         assertEquals(Arrays.asList(MISSING, RECOVERED), logs);
     }
 
@@ -167,10 +235,77 @@ class LoginRefreshTest {
         assertTrue(logs.get(0).contains(file.getFileName().toString()));
         Files.delete(file);
         refresh.check(session);
+        assertEquals(1, refreshes);
         assertEquals(2, logs.size());
         assertEquals(RECOVERED, logs.get(1));
         MusicHttpClient.loadCookies(file);
         assertEquals("rotated", token());
+    }
+
+    @Test void businessCode400IsReportedAndAValidRefreshRecovers() {
+        CookieStore session = MusicHttpClient.createCookieStore();
+        responseCookie = "MUSIC_U=must-not-apply; Path=/";
+        refreshBody = "{\"code\":200,\"bizCode\":\"400\"}";
+        refresh.check(session);
+        assertEquals(Collections.singletonList("[AllMusic/netapi] 登录续期失败（bizCode=400），将自动重试"), logs);
+
+        assertEquals("initial", token());
+        nextDay();
+        refreshBody = "{\"code\":200,\"bizCode\":200}";
+        responseCookie = "MUSIC_U=rotated; Path=/";
+        refresh.check(session);
+        assertEquals(Arrays.asList("[AllMusic/netapi] 登录续期失败（bizCode=400），将自动重试", RECOVERED), logs);
+    }
+
+    @Test void refresh301DoesNotDiscardAStillValidSession() {
+        CookieStore session = MusicHttpClient.createCookieStore();
+        responseCookie = "MUSIC_U=; Path=/; Max-Age=0";
+        refreshBody = "{\"code\":301}";
+        refresh.check(session);
+        assertEquals(Collections.singletonList("[AllMusic/netapi] 登录续期失败（301），将自动重试"), logs);
+        assertEquals("initial", token());
+
+        assertEquals(2, accounts);
+        nextDay();
+        refreshBody = "{\"code\":200}";
+        responseCookie = "MUSIC_U=rotated; Path=/";
+        refresh.check(session);
+        assertEquals(Arrays.asList("[AllMusic/netapi] 登录续期失败（301），将自动重试", RECOVERED), logs);
+        assertEquals("rotated", token());
+    }
+
+    @Test void confirmsLogoutOnlyWhenAccountAlsoRejects() {
+        refreshBody = "{\"code\":401}";
+        recheck = "{\"code\":200,\"profile\":null}";
+        refresh.check(MusicHttpClient.createCookieStore());
+        assertEquals(2, accounts);
+        assertEquals(Collections.singletonList("[AllMusic/netapi] 账号已退出，请更新 cookie.json 后执行 /music reload"), logs);
+    }
+
+    @Test void manuallyReplacedSessionDoesNotInheritCooldown() throws Exception {
+        refresh.check(MusicHttpClient.createCookieStore());
+        importToken("manual");
+        responseCookie = "MUSIC_U=renewed; Path=/";
+        refresh.check(MusicHttpClient.createCookieStore());
+        assertEquals(2, refreshes);
+        assertEquals("renewed", token());
+        assertEquals(Arrays.asList(MISSING, RECOVERED), logs);
+    }
+
+    @Test void invalidResponseAndTemporaryFailureRetryWithoutChangingCookie() throws Exception {
+        CookieStore session = MusicHttpClient.createCookieStore();
+        responseCookie = "MUSIC_U=must-not-apply; Path=/";
+        refreshBody = "<html>unavailable</html>";
+        refresh.check(session);
+        refreshBody = "{\"code\":503}";
+        refresh.check(session);
+        refreshBody = "{\"code\":200,\"bizCode\":\"untrusted-output\"}";
+        refresh.check(session);
+        assertEquals(3, refreshes);
+        assertEquals(3, logs.size());
+        assertFalse(logs.toString().contains("untrusted-output"));
+        MusicHttpClient.loadCookies(file);
+        assertEquals("initial", token());
     }
 
     @Test void reloadReusesWorkerAndStopEndsIt() throws Exception {
